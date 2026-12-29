@@ -2,4 +2,5 @@
 /.github
 /__pycache__
 settings.json
+/logs/
 test_*.py

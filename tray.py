@@ -3,7 +3,28 @@ import ctypes as c
 from ctypes import wintypes as w
 from collections import deque
 
-from monitor import bind, user
+from monitor import bind, user, kernel
+
+create_event = bind(kernel.CreateEventW, w.HANDLE, c.c_void_p, w.BOOL, w.BOOL, w.LPCWSTR)
+signal = bind(kernel.SetEvent, w.BOOL, w.HANDLE)
+wait = bind(kernel.WaitForSingleObject, w.DWORD, w.HANDLE, w.DWORD)
+close_handle = bind(kernel.CloseHandle, w.BOOL, w.HANDLE)
+INSTANCE_NAME = r'Local\ChatteringCanceler.Show.6b5de211'
+
+
+def acquire_instance(start_hidden):
+    # The named event both reserves the session and queues a request to show the UI.
+    c.set_last_error(0)
+    handle = create_event(None, False, False, INSTANCE_NAME)
+    error = c.get_last_error()
+    if not handle:
+        raise c.WinError(error)
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        if not start_hidden:
+            signal(handle)
+        close_handle(handle)
+        return None
+    return handle
 
 MESSAGE = 0x8010
 PROC = c.WINFUNCTYPE(w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)

@@ -9,7 +9,13 @@ class Button:
     previous_cycle: float = float('inf')
     duration: float = 0
 
-    def event(self, pressed, now, limit, auto, interval=85, use_cycle=True):
+    double_blocked: bool = False
+    confirm_blocked: bool = False
+    pending: bool = False
+    protected: bool = False
+
+    def event(self, pressed, now, limit, auto, interval=85, use_cycle=True, rule=None,
+              confirm=0, target=35):
         if not pressed:
             if self.down is None:
                 return False, None
@@ -25,8 +31,25 @@ class Button:
             return False, None
         gap = now - self.up
         cycle = gap + self.duration
-        rapid = auto and max(self.previous_cycle, cycle) <= interval
-        self.previous_cycle = cycle
+        if confirm:
+            # Only future presses can be protected. Never replay the suppressed pair.
+            rapid = limit > 0 and (
+                (self.protected and cycle <= (interval if auto else confirm))
+                or (self.pending and cycle <= confirm)
+                or max(self.previous_cycle, cycle) <= (min(confirm, interval) if auto else confirm))
+        else:
+            rapid = auto and max(self.previous_cycle, cycle) <= interval
         elapsed = cycle if use_cycle else gap
-        self.blocked = elapsed < limit and not rapid
+        self.confirm_blocked = (confirm > 0 and limit > 0 and not rapid
+                                and elapsed >= limit and cycle < target)
+        self.double_blocked = (limit > 0 and not rapid and elapsed >= limit and not self.confirm_blocked
+                               and rule is not None and rule['enabled']
+                               and self.previous_cycle != float('inf')
+                               and rule['lower'] <= self.previous_cycle
+                               and (rule['upper'] == 0 or self.previous_cycle < rule['upper'])
+                               and (rule['threshold'] == 0 or cycle < rule['threshold']))
+        self.previous_cycle = cycle
+        self.blocked = (elapsed < limit and not rapid) or self.confirm_blocked or self.double_blocked
+        self.pending = bool(confirm and self.blocked)
+        self.protected = bool(confirm and rapid)
         return self.blocked, (gap, cycle, rapid)
