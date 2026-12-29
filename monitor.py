@@ -5,7 +5,8 @@ from threading import Thread, Event
 from time import perf_counter_ns, time
 
 from debounce import Button
-from preferences import DOUBLE
+from preferences import DOUBLE, HOLD
+from math import ceil
 
 user = c.WinDLL('user32', use_last_error=True)
 kernel = c.WinDLL('kernel32', use_last_error=True)
@@ -26,7 +27,31 @@ install = bind(user.SetWindowsHookExW, w.HHOOK, c.c_int, callback, w.HINSTANCE, 
 forward = bind(user.CallNextHookEx, w.LPARAM, w.HHOOK, c.c_int, w.WPARAM, w.LPARAM)
 remove = bind(user.UnhookWindowsHookEx, w.BOOL, w.HHOOK)
 module = bind(kernel.GetModuleHandleW, w.HINSTANCE, w.LPCWSTR)
-get_message = bind(user.GetMessageW, c.c_int, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT)
+peek = bind(user.PeekMessageW, w.BOOL, c.POINTER(w.MSG), w.HWND, w.UINT, w.UINT, w.UINT)
+wait_messages = bind(user.MsgWaitForMultipleObjectsEx, w.DWORD, w.DWORD, c.c_void_p,
+                     w.DWORD, w.DWORD, w.DWORD)
+
+
+# MOUSEINPUT has the same layout as Mouse (two LONGs, three DWORDs, ULONG_PTR).
+class Input(c.Structure):
+    _fields_ = [('kind', w.DWORD), ('mouse', Mouse)]
+
+
+send = bind(user.SendInput, w.UINT, w.UINT, c.POINTER(Input), c.c_int)
+
+
+def send_release(index, follow_down=False):
+    flags = (4, 16)[index]
+    inputs = (Input * (2 if follow_down else 1))()
+    inputs[0].mouse.flags = flags
+    if follow_down:
+        inputs[1].mouse.flags = flags >> 1
+    return send(len(inputs), inputs, c.sizeof(Input))
+
+
+def milliseconds():
+    return perf_counter_ns() / 1_000_000
+
 events = {0x201: (0, True), 0x202: (0, False), 0x204: (1, True), 0x205: (1, False)}
 
 
@@ -39,6 +64,9 @@ class Monitor(Thread):
     def __init__(self, initial_key='F8'):
         super().__init__(daemon=True)
         self.buttons = [Button(), Button()]
+        self.holds = (HOLD, HOLD)
+        self.releases = [None, None]
+        self.hold_started = [False, False]
         self.rows = SimpleQueue()
         self.recording = None
         self.settings = ((0, 0), True, 85, True, (DOUBLE, DOUBLE), 50, 35)
@@ -78,16 +106,69 @@ class Monitor(Thread):
         self.key_id = new_id
         self.hotkey = name
 
+    def finish_release(self, index):
+        released, _ = self.releases[index]
+        self.releases[index] = None
+        self.buttons[index].event(False, released, 0, False)
+
+    def deliver_release(self, index, follow_down=False):
+        count = send_release(index, follow_down)
+        if not count:
+            count = send_release(index, follow_down)
+        if count == 0:
+            self.watch_errors.put('解除を送信できませんでした。長押し保護を切り、ボタンを再度押して離してください。')
+        return count
+
+    def flush_releases(self, now, force=False):
+        for index, pending in enumerate(self.releases):
+            if pending and (force or now >= pending[1] or self.bypass or not self.holds[index]['enabled']):
+                self.finish_release(index)
+                self.deliver_release(index)
+
     def process(self, code, msg, ptr):
         if code == 0 and msg in events and not Mouse.from_address(ptr).flags & 1:
             index, pressed = events[msg]
             settings, bypass, recording = self.settings, self.bypass, self.recording
             limits, auto, interval, use_cycle, rules, confirm, target = settings
             limit = 0 if bypass else limits[index]
+            now = milliseconds()
+            button = self.buttons[index]
+            hold = self.holds[index]
+            pending = self.releases[index]
+            if pending:
+                released, deadline = pending
+                if not pressed:
+                    return 1
+                if now < deadline and hold['enabled'] and not bypass:
+                    self.releases[index] = None
+                    self.hold_started[index] = True
+                    gap, cycle = now - released, now - button.down
+                    self.rows.put((index, gap, cycle, '長押し継続'))
+                    if recording is not None:
+                        prior = button.previous_cycle
+                        recording.put((time(), index, None if prior == float('inf') else prior,
+                                       cycle, released - button.down, gap, '長押し継続', settings, bypass))
+                    return 1
+                # A physical press raced the timeout. Queue UP before the new DOWN.
+                self.finish_release(index)
+            if pressed and button.down is None:
+                self.hold_started[index] = False
+            if (not pressed and not bypass and hold['enabled'] and not button.blocked
+                    and button.down is not None):
+                duration = now - button.down
+                # Only bridge early contact bounce on the first press of a burst.
+                initial = hold.get('initial', HOLD['initial'])
+                early = (0 < initial and duration <= initial
+                         and button.previous_cycle > max(75, confirm, interval if auto else 0))
+                if early or self.hold_started[index] or duration >= hold['minimum']:
+                    self.releases[index] = (now, now + hold['delay'])
+                    if hasattr(self, 'tid'):
+                        user.PostThreadMessageW(self.tid, 0, 0, 0)
+                    return 1
             previous = self.buttons[index].previous_cycle
             first = pressed and self.buttons[index].down is None and self.buttons[index].up is None
             block, row = self.buttons[index].event(
-                pressed, perf_counter_ns() / 1_000_000, limit, auto, interval, use_cycle,
+                pressed, now, limit, auto, interval, use_cycle,
                 rules[index], confirm, target)
             if row:
                 gap, cycle, rapid = row
@@ -104,6 +185,8 @@ class Monitor(Thread):
                     recording.put((time(), index, None if previous == float('inf') else previous,
                                    cycle, None if first else self.buttons[index].duration,
                                    gap, result, settings, bypass))
+            if pending and self.deliver_release(index, not block) == 2:
+                return 1
             if block:
                 return 1
         return forward(None, code, msg, ptr)
@@ -120,14 +203,26 @@ class Monitor(Thread):
         msg = w.MSG()
         self.ready.set()
         try:
-            while get_message(c.byref(msg), None, 0, 0) > 0:
+            while True:
+                # PeekMessage also dispatches the synchronous mouse hook callbacks.
+                if not peek(c.byref(msg), None, 0, 0, 1):
+                    self.flush_releases(milliseconds())
+                    deadline = min((p[1] for p in self.releases if p), default=None)
+                    timeout = 0xffffffff if deadline is None else max(0, ceil(deadline - milliseconds()))
+                    if wait_messages(0, None, timeout, 0x04ff, 4) == 0xffffffff:
+                        self.watch_errors.put('マウス監視が停止しました。再起動してください。')
+                        break
+                    continue
+                if msg.message == 0x12:
+                    break
                 if msg.message == 0x8002:
                     replacement = install(14, proc, module(None), 0)
                     if replacement:
                         remove(hook)
                         hook = replacement
                         for index, button in enumerate(self.buttons):
-                            if button.down is not None and not user.GetAsyncKeyState(index + 1) & 0x8000:
+                            if (not self.releases[index] and button.down is not None
+                                    and not user.GetAsyncKeyState(index + 1) & 0x8000):
                                 self.buttons[index] = Button()
                     else:
                         self.watch_errors.put(f'監視の再登録に失敗しました。\n{c.WinError(c.get_last_error())}')
@@ -137,6 +232,7 @@ class Monitor(Thread):
                 elif msg.message == 0x312 and msg.wParam == self.key_id and self.hotkey != '無効':
                     self.bypass = not self.bypass
         finally:
+            self.flush_releases(milliseconds(), force=True)
             if self.hotkey != '無効':
                 user.UnregisterHotKey(None, self.key_id)
             remove(hook)

@@ -4,9 +4,17 @@ from tempfile import NamedTemporaryFile
 
 PATH = Path(__file__).with_name('settings.json')
 DOUBLE = dict(enabled=True, lower=100, upper=280, threshold=32)
+HOLD = dict(enabled=False, minimum=150, delay=20, initial=8)
 DEFAULTS = dict(enabled=[False, False], limits=[12, 12], auto=True,
                 interval=85, hotkey='F8', use_cycle=True, confirm=50, target=35,
-                double=[DOUBLE.copy(), DOUBLE.copy()])
+                double=[DOUBLE.copy(), DOUBLE.copy()], hold=[HOLD.copy(), HOLD.copy()])
+
+
+def valid_hold(rule):
+    return (isinstance(rule, dict) and type(rule.get('enabled')) is bool
+            and type(rule.get('initial', 8)) is int and 0 <= rule.get('initial', 8) <= 50
+            and type(rule.get('minimum')) is int and 1 <= rule['minimum'] <= 10000
+            and type(rule.get('delay')) is int and 1 <= rule['delay'] <= 200)
 
 
 def valid_double(rule):
@@ -40,6 +48,11 @@ def load(keys):
     rules = data.setdefault('double', [DOUBLE.copy(), DOUBLE.copy()])
     if not isinstance(rules, list) or len(rules) != 2 or not all(map(valid_double, rules)):
         raise ValueError('クリック周期に応じた追加抑制の設定が正しくありません。')
+    holds = data.setdefault('hold', [HOLD.copy(), HOLD.copy()])
+    if not isinstance(holds, list) or len(holds) != 2 or not all(map(valid_hold, holds)):
+        raise ValueError('長押し保護の設定が正しくありません。')
+    for hold in holds:
+        hold.setdefault('initial', 8)
     return data
 
 

@@ -37,6 +37,7 @@ def run_app(smoke, start_hidden, instance):
         messagebox.showwarning('設定', f'設定を読み込めないため初期値で起動します。\n{exc}')
         cfg = preferences.DEFAULTS
     monitor = Monitor(cfg['hotkey'])
+    monitor.holds = cfg['hold']
     enabled = [tk.BooleanVar(value=v) for v in cfg['enabled']]
     limits = [tk.StringVar(value=v) for v in cfg['limits']]
     auto = tk.BooleanVar(value=cfg['auto'])
@@ -92,6 +93,23 @@ def run_app(smoke, start_hidden, instance):
         tk.Label(line, text='ms 未満', bg='white').pack(side='left')
     tk.Label(group, text='「ms 未満」は 0 で上限なし。今回を 0 にすると通常のクリックも抑制されます。',
              bg='white', fg='#994215').pack(anchor='w')
+    tk.Label(group, text='長押し保護（通常の抑制とは独立）', bg='white', fg='#123354',
+             font=('Yu Gothic UI', 11, 'bold')).pack(anchor='w', pady=(6, 0))
+    hold_fields = []
+    for i, hold in enumerate(cfg['hold']):
+        line = tk.Frame(group, bg='white')
+        line.pack(fill='x')
+        row = {'enabled': tk.BooleanVar(value=hold['enabled'])}
+        hold_fields.append(row)
+        tk.Checkbutton(line, text=names[i], variable=row['enabled'], bg='white').pack(side='left')
+        for key, label, maximum in [('initial', '押下', 50), ('minimum', 'ms 以内 または', 10000), ('delay', 'ms 以上で解除を', 200)]:
+            tk.Label(line, text=label, bg='white').pack(side='left', padx=4)
+            row[key] = tk.StringVar(value=hold[key])
+            ttk.Spinbox(line, from_=0 if key == 'initial' else 1, to=maximum, width=5,
+                        textvariable=row[key]).pack(side='left')
+        tk.Label(line, text='ms 保留', bg='white').pack(side='left')
+    tk.Label(group, text='開始直後の保護は連打中を除きます（0で無効）。保留中に押し直すと長押しを継続します。',
+             bg='white', fg='#475569').pack(anchor='w')
     interval = tk.StringVar(value=cfg['interval'])
     shortcut = tk.StringVar(value=cfg['hotkey'])
     line = tk.Frame(normal, bg='white')
@@ -167,13 +185,26 @@ def run_app(smoke, start_hidden, instance):
                                      '今回は 0～100 の整数です。上限は 0 で無制限です。')
                 return
             rules.append(rule)
+        holds = []
+        for name, row in zip(names, hold_fields):
+            try:
+                hold = {k: v.get() if k == 'enabled' else int(v.get()) for k, v in row.items()}
+                if not preferences.valid_hold(hold):
+                    raise ValueError
+            except ValueError:
+                tabs.select(group)
+                messagebox.showerror('長押し保護', f'{name}の開始直後は0～50、長押しは1～10000、保留は1～200の整数です。')
+                return
+            holds.append(hold)
+        monitor.holds = holds
         monitor.settings = (tuple(v if e.get() else 0 for v, e in zip(values, enabled)),
                             auto.get(), period, use_cycle.get(), rules, window, threshold)
         if monitor.request_key(shortcut.get()):
             try:
                 preferences.save(dict(enabled=[e.get() for e in enabled], limits=values,
                                       auto=auto.get(), interval=period, hotkey=monitor.hotkey,
-                                      use_cycle=use_cycle.get(), double=rules, confirm=window, target=threshold))
+                                      use_cycle=use_cycle.get(), double=rules, confirm=window, target=threshold,
+                                      hold=holds))
             except OSError as exc:
                 messagebox.showerror('設定', f'設定を適用しましたが保存できませんでした。\n{exc}')
 
@@ -191,7 +222,8 @@ def run_app(smoke, start_hidden, instance):
     ttk.Button(bar, text='設定を適用・保存', command=apply).pack(side='left')
     protect = ttk.Button(bar, command=toggle)
     protect.pack(side='left', padx=8)
-    table = ttk.Treeview(panel, columns=list('abcde'), show='headings', height=5)
+    history_height = max(1, min(5, 5 + (root.winfo_screenheight() - 900) // 26))
+    table = ttk.Treeview(panel, columns=list('abcde'), show='headings', height=history_height)
     for key, name, width in zip('abcde', ['時刻', 'ボタン', '離す→押す (ms)', '押す→押す (ms)', '処理'],
                                 [84, 64, 135, 135, 130]):
         table.heading(key, text=name)
@@ -301,7 +333,8 @@ def run_app(smoke, start_hidden, instance):
             shortcut.set(monitor.hotkey)
             messagebox.showwarning('手動保護キー', monitor.errors.get())
         limits_now, active, period, by_cycle, _, window, threshold = monitor.settings
-        info = '   '.join(n + (f' {v} ms' if v else ' 測定のみ') for n, v in zip(names, limits_now))
+        info = '   '.join(n + (f' {v} ms' if v else '' if h['enabled'] else ' 測定のみ') + ('＋長押し' if h['enabled'] else '')
+                          for n, v, h in zip(names, limits_now, monitor.holds))
         status.config(text='手動保護中   左右とも全打通過' if monitor.bypass else
                       ('押す→押す   ' if by_cycle else '離す→押す   ') +
                       info + (f'   自動保護 {period} ms' if active else '   自動保護 OFF') +
